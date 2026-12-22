@@ -291,6 +291,32 @@ func TestResolveBlockDeviceToPhysicalDevice(t *testing.T) {
 			expected: "/dev/nvme0",
 		},
 		{
+			name:        "nvme-oF namespace without a multipath head to controller",
+			blockDevice: "/dev/nvme4n1",
+			evalSymlinksFn: func(s string) (string, error) {
+				switch s {
+				case "/sys/class/block/nvme4n1":
+					return "/sys/devices/virtual/nvme-fabrics/ctl/nvme4/nvme4n1", nil
+				default:
+					return s, nil
+				}
+			},
+			expected: "/dev/nvme4",
+		},
+		{
+			name:        "nvme-oF partition without a multipath head to controller",
+			blockDevice: "/dev/nvme4n1p1",
+			evalSymlinksFn: func(s string) (string, error) {
+				switch s {
+				case "/sys/class/block/nvme4n1p1":
+					return "/sys/devices/virtual/nvme-fabrics/ctl/nvme4/nvme4n1/nvme4n1p1", nil
+				default:
+					return s, nil
+				}
+			},
+			expected: "/dev/nvme4",
+		},
+		{
 			name:        "sda partition to base device",
 			blockDevice: "/dev/sda2",
 			evalSymlinksFn: func(s string) (string, error) {
@@ -367,6 +393,140 @@ func TestResolveBlockDeviceToPhysicalDevice(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Equal(t, tt.expected, device)
 		})
+	}
+}
+
+// TestResolveBlockDeviceToPhysicalDeviceNVMeMultipathHead covers namespace
+// heads of native NVMe multipath, whose sysfs path is under
+// nvme-subsystem/nvme-subsysN and has no "nvme/" or "block/" component.
+func TestResolveBlockDeviceToPhysicalDeviceNVMeMultipathHead(t *testing.T) {
+	// build creates <root>/devices/virtual/nvme-subsystem/nvme-subsys1 with the
+	// given controllers (name -> state; empty state means no state file) and
+	// returns the sysfs path of the head nvme1n1.
+	build := func(t *testing.T, controllers map[string]string, extra ...string) string {
+		subsys := filepath.Join(t.TempDir(), "devices/virtual/nvme-subsystem/nvme-subsys1")
+		assert.NoError(t, os.MkdirAll(filepath.Join(subsys, "nvme1n1"), 0o755))
+		for name, state := range controllers {
+			pathDisk := "nvme1c" + strings.TrimPrefix(name, "nvme") + "n1"
+			assert.NoError(t, os.MkdirAll(filepath.Join(subsys, name, pathDisk), 0o755))
+			if state != "" {
+				assert.NoError(t, os.WriteFile(filepath.Join(subsys, name, "state"), []byte(state+"\n"), 0o644))
+			}
+		}
+		for _, name := range extra {
+			assert.NoError(t, os.MkdirAll(filepath.Join(subsys, name), 0o755))
+		}
+		return filepath.Join(subsys, "nvme1n1")
+	}
+
+	resolve := func(dev, sysPath string) (string, error) {
+		return resolveBlockDeviceToPhysicalDeviceWithDeps(dev, func(s string) (string, error) {
+			if s == "/sys/class/block/"+filepath.Base(dev) {
+				return sysPath, nil
+			}
+			return s, nil
+		})
+	}
+
+	t.Run("head resolves to its only controller", func(t *testing.T) {
+		head := build(t, map[string]string{"nvme1": "live"})
+		got, err := resolve("/dev/nvme1n1", head)
+		assert.NoError(t, err)
+		assert.Equal(t, "/dev/nvme1", got)
+	})
+
+	t.Run("head partition resolves to the controller", func(t *testing.T) {
+		head := build(t, map[string]string{"nvme1": "live"})
+		got, err := resolve("/dev/nvme1n1p1", filepath.Join(head, "nvme1n1p1"))
+		assert.NoError(t, err)
+		assert.Equal(t, "/dev/nvme1", got)
+	})
+
+	t.Run("several controllers give the lowest live one, ordered by number", func(t *testing.T) {
+		head := build(t, map[string]string{"nvme2": "live", "nvme10": "live", "nvme9": "live"})
+		got, err := resolve("/dev/nvme1n1", head)
+		assert.NoError(t, err)
+		assert.Equal(t, "/dev/nvme2", got)
+	})
+
+	t.Run("a live controller is preferred over a lower non-live one", func(t *testing.T) {
+		head := build(t, map[string]string{"nvme1": "connecting", "nvme2": "live"})
+		got, err := resolve("/dev/nvme1n1", head)
+		assert.NoError(t, err)
+		assert.Equal(t, "/dev/nvme2", got)
+	})
+
+	t.Run("a live controller exposing only another namespace is skipped", func(t *testing.T) {
+		head := build(t, map[string]string{"nvme2": "live"}, "nvme0/nvme1c0n2")
+		assert.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(head), "nvme0", "state"), []byte("live\n"), 0o644))
+		got, err := resolve("/dev/nvme1n1", head)
+		assert.NoError(t, err)
+		assert.Equal(t, "/dev/nvme2", got)
+	})
+
+	t.Run("no live controller falls back to the lowest one", func(t *testing.T) {
+		head := build(t, map[string]string{"nvme3": "connecting", "nvme2": ""})
+		got, err := resolve("/dev/nvme1n1", head)
+		assert.NoError(t, err)
+		assert.Equal(t, "/dev/nvme2", got)
+	})
+
+	t.Run("non-controller entries such as hidden path disks are ignored", func(t *testing.T) {
+		head := build(t, map[string]string{"nvme2": "live"}, "nvme1c2n1", "power", "nvme")
+		got, err := resolve("/dev/nvme1n1", head)
+		assert.NoError(t, err)
+		assert.Equal(t, "/dev/nvme2", got)
+	})
+
+	t.Run("subsystem without a controller fails", func(t *testing.T) {
+		head := build(t, nil)
+		_, err := resolve("/dev/nvme1n1", head)
+		assert.ErrorContains(t, err, "exposes namespace nvme1n1")
+	})
+
+	t.Run("subsystem directory that cannot be read fails", func(t *testing.T) {
+		_, err := resolve("/dev/nvme1n1", "/nonexistent/devices/virtual/nvme-subsystem/nvme-subsys1/nvme1n1")
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		assert.ErrorContains(t, err, "nvme-subsys1")
+	})
+
+	t.Run("an empty or unrelated sysfs path fails without a panic", func(t *testing.T) {
+		for _, sysPath := range []string{"", "/", "/xxx/cc/tt/aa/", "nvme-subsystem", "/nvme-subsystem/nvme-subsys1/"} {
+			_, err := resolve("/dev/foo0", sysPath)
+			assert.ErrorContains(t, err, "failed to parse device layers", "sysfs path %q", sysPath)
+		}
+	})
+
+	t.Run("a path outside nvme-subsystem still fails", func(t *testing.T) {
+		_, err := resolve("/dev/foo0", "/sys/devices/virtual/foo/foo0")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to parse device layers")
+	})
+}
+
+// Run on a host with a native multipath namespace head, for example:
+//
+//	LONGHORN_TEST_NVME_HEAD=/dev/nvme1n1 LONGHORN_TEST_NVME_CONTROLLER=/dev/nvme1 go test ./sys -run RealNVMe -count=1 -v
+func TestResolveBlockDeviceToPhysicalDeviceRealNVMeMultipathHead(t *testing.T) {
+	head := os.Getenv("LONGHORN_TEST_NVME_HEAD")
+	want := os.Getenv("LONGHORN_TEST_NVME_CONTROLLER")
+	if head == "" && want == "" {
+		t.Skip("set LONGHORN_TEST_NVME_HEAD and LONGHORN_TEST_NVME_CONTROLLER to test a real multipath head")
+	}
+	if head == "" || want == "" {
+		t.Fatal("both the namespace head and expected controller are required")
+	}
+
+	sysPath, err := filepath.EvalSymlinks(filepath.Join("/sys/class/block", filepath.Base(head)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(filepath.Dir(filepath.Dir(sysPath))) != "nvme-subsystem" {
+		t.Fatalf("%s is not a native multipath namespace head (sysfs: %s); pass the head, not a partition", head, sysPath)
+	}
+	got, err := ResolveBlockDeviceToPhysicalDevice(head)
+	if assert.NoError(t, err) {
+		assert.Equal(t, want, got)
 	}
 }
 
